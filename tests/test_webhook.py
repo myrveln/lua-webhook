@@ -286,7 +286,7 @@ class TestWebhookCorsAndOptions:
 
     def test_search_without_query(self):
         """Test search without query parameter"""
-        response = http_get(f"{BASE_URL}/_search")
+        response = http_get(f"{BASE_URL}/_search?category=default")
 
         assert response.status_code == 400
         data = response.json()
@@ -354,7 +354,7 @@ class TestWebhookAdvancedFeatures:
         time.sleep(0.5)  # Brief delay for indexing
 
         # Search
-        response = http_get(f"{BASE_URL}/_search?q=laptop")
+        response = http_get(f"{BASE_URL}/_search?category=products&q=laptop")
 
         assert response.status_code == 200
         data = response.json()
@@ -366,7 +366,7 @@ class TestWebhookAdvancedFeatures:
         for i in range(3):
             http_post(f"{BASE_URL}/search-page", json={"tag": "cursor-search", "i": i})
 
-        first = http_get(f"{BASE_URL}/_search?q=cursor-search&limit=1")
+        first = http_get(f"{BASE_URL}/_search?category=search-page&q=cursor-search&limit=1")
         assert first.status_code == 200
         d1 = first.json()
         assert d1["count"] == 1
@@ -375,7 +375,7 @@ class TestWebhookAdvancedFeatures:
 
         key1 = d1["results"][0]["key"]
 
-        second = http_get(f"{BASE_URL}/_search?q=cursor-search&limit=1&cursor={c1}")
+        second = http_get(f"{BASE_URL}/_search?category=search-page&q=cursor-search&limit=1&cursor={c1}")
         assert second.status_code == 200
         d2 = second.json()
         assert d2["count"] == 1
@@ -384,7 +384,7 @@ class TestWebhookAdvancedFeatures:
 
     def test_search_include_payload_false(self):
         http_post(f"{BASE_URL}/search-nopayload", json={"tag": "no-payload", "x": 1})
-        resp = http_get(f"{BASE_URL}/_search?q=no-payload&limit=5&include_payload=false")
+        resp = http_get(f"{BASE_URL}/_search?category=search-nopayload&q=no-payload&limit=5&include_payload=false")
         assert resp.status_code == 200
         data = resp.json()
         assert data["count"] >= 1
@@ -392,7 +392,7 @@ class TestWebhookAdvancedFeatures:
 
     def test_statistics(self):
         """Test statistics endpoint"""
-        response = http_get(f"{BASE_URL}/_stats")
+        response = http_get(f"{BASE_URL}/_stats?category=default")
 
         assert response.status_code == 200
         data = response.json()
@@ -503,8 +503,8 @@ class TestWebhookAdvancedFeatures:
 class TestWebhookExportImport:
     """Test export and import functionality"""
 
-    def test_export_all_webhooks(self):
-        """Test exporting all webhooks"""
+    def test_export_requires_category(self):
+        """Global export must not expose other categories."""
         # Create test webhooks
         for i in range(3):
             http_post(f"{BASE_URL}/export-test", json={"item": i})
@@ -512,11 +512,7 @@ class TestWebhookExportImport:
         # Export
         response = http_get(f"{BASE_URL}/_export")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert "version" in data
-        assert "exported_at" in data
-        assert "webhooks" in data
+        assert response.status_code == 400
 
     def test_export_category(self):
         """Test exporting specific category"""
@@ -530,6 +526,152 @@ class TestWebhookExportImport:
         data = response.json()
         assert data["category"] == "export-cat"
         assert "total_exported" in data
+
+    def test_full_api_flow_sequence(self):
+        """Exercise the category-scoped API end-to-end."""
+        category = f"flow-{int(time.time() * 1000)}"
+
+        # 1) Create webhook
+        create = http_post(
+            f"{BASE_URL}/{category}",
+            json={"order_id": 12345, "total": 99.99, "ttl": 3600},
+        )
+        assert create.status_code == 200
+        create_data = create.json()
+        key = create_data["key"]
+        assert key.startswith(f"{category}:")
+
+        # 2) Retrieve webhook by key
+        get_key = http_get(f"{BASE_URL}/{category}/{key}")
+        assert get_key.status_code == 200
+        assert get_key.json()["key"] == key
+
+        # 3) Patch webhook
+        patch = http_patch(
+            f"{BASE_URL}/{category}/{key}",
+            json={"ttl": 7200, "callback_url": "https://github.com/myrveln/lua-webhook"},
+        )
+        assert patch.status_code == 200
+        patch_data = patch.json()
+        assert patch_data["status"] == "updated"
+
+        # 4) Batch create multiple webhooks
+        batch = http_post(
+            f"{BASE_URL}/{category}/_batch",
+            json={
+                "items": [
+                    {"event": "order.created", "order_id": 1001, "ttl": 3600},
+                    {"event": "order.updated", "order_id": 1002, "ttl": 3600},
+                    {"event": "order.canceled", "order_id": 1003, "ttl": 3600},
+                ]
+            },
+        )
+        assert batch.status_code == 200
+        batch_data = batch.json()
+        assert batch_data["total_created"] == 3
+        assert len(batch_data["success"]) == 3
+
+        # 5) Replay webhook
+        replay = http_post(
+            f"{BASE_URL}/{category}/{key}/_replay",
+            json={"ttl": 1800},
+        )
+        assert replay.status_code == 200
+        replay_data = replay.json()
+        assert replay_data["status"] == "replayed"
+        replay_key = replay_data["new_key"]
+        assert replay_key
+
+        # 6) Export category
+        export_resp = http_get(f"{BASE_URL}/{category}/_export")
+        assert export_resp.status_code == 200
+        export_data = export_resp.json()
+        assert export_data["category"] == category
+        assert export_data["total_exported"] >= 1
+
+        # 7) Delete replayed webhook
+        delete_replay = http_delete(f"{BASE_URL}/{category}/{replay_key}")
+        assert delete_replay.status_code == 200
+        assert delete_replay.json()["status"] == "deleted"
+
+        # 8) Import previously exported data
+        import_resp = http_post(f"{BASE_URL}/_import?category={category}", json=export_data)
+        assert import_resp.status_code == 200
+        import_data = import_resp.json()
+        assert import_data["total_imported"] >= 1
+
+        # 9) Verify creation metadata in the category listing.
+        final_list = http_get(
+            f"{BASE_URL}/{category}?include_payload=true&limit=200&no_activity=1"
+        )
+        assert final_list.status_code == 200
+        final_data = final_list.json()
+        methods = [item.get("request_method") for item in final_data.get("keys", [])]
+
+        # GET, PATCH and DELETE do not create extra stored webhooks.
+        assert "POST" in methods
+        assert "BATCH" in methods
+        assert "IMPORT" in methods
+
+
+class TestCategoryPrivacy:
+    def test_global_endpoints_require_one_category(self):
+        for endpoint in ("_search?q=value", "_stats", "_export", "_ws"):
+            response = http_get(f"{BASE_URL}/{endpoint}")
+            assert response.status_code == 400
+            assert response.json()["error_code"] == "INVALID_CATEGORY"
+        response = http_post(f"{BASE_URL}/_import", json={"webhooks": []})
+        assert response.status_code == 400
+
+    def test_search_stats_and_export_are_scoped(self):
+        marker = f"privacy-{time.time_ns()}"
+        category = f"scope-{time.time_ns()}"
+        other = f"other-{time.time_ns()}"
+        for name in (category, other):
+            assert http_post(f"{BASE_URL}/{name}", json={"marker": marker}).status_code == 200
+
+        search = http_get(f"{BASE_URL}/_search", params={"category": category, "q": marker}).json()
+        assert search["count"] == 1
+        assert all(item["category"] == category for item in search["results"])
+        stats = http_get(f"{BASE_URL}/_stats", params={"category": category}).json()
+        assert stats["categories"] == {category: 1}
+        assert stats["oldest_webhook"].startswith(category + ":")
+        export = http_get(f"{BASE_URL}/_export", params={"category": category}).json()
+        assert export["total_exported"] == 1
+        assert all(item["category"] == category for item in export["webhooks"])
+
+    def test_import_cannot_write_another_category(self):
+        category = f"import-{time.time_ns()}"
+        other = f"other-{time.time_ns()}"
+        response = http_post(
+            f"{BASE_URL}/_import",
+            params={"category": category},
+            json={"webhooks": [{"category": other, "payload": {"test": True}}]},
+        )
+        assert response.status_code == 200
+        assert response.json()["total_imported"] == 0
+        assert response.json()["total_failed"] == 1
+        assert http_get(f"{BASE_URL}/{other}").json()["count"] == 0
+
+    def test_scoped_operations_reject_a_foreign_index_entry(self):
+        category = f"index-{time.time_ns()}"
+        other = f"other-{time.time_ns()}"
+        created = http_post(f"{BASE_URL}/{other}", json={"marker": "foreign"}).json()
+        key = created["key"]
+        client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+        index = f"webhook:_index:{category}"
+        client.zadd(index, {key: time.time()})
+        try:
+            for endpoint in ("_search?q=foreign", "_stats", "_export"):
+                separator = "&" if "?" in endpoint else "?"
+                response = http_get(f"{BASE_URL}/{endpoint}{separator}category={category}")
+                assert response.status_code in (500, 503)
+                assert other not in response.text
+            listing = http_get(f"{BASE_URL}/{category}")
+            assert listing.status_code == 500
+            assert other not in listing.text
+        finally:
+            client.zrem(index, key)
 
 
 class TestWebhookMetrics:

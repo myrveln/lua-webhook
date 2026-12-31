@@ -16,6 +16,10 @@ services:
     environment:
       WEBHOOK_REDIS_HOST: valkey
       WEBHOOK_REDIS_PORT: "6379"
+      WEBHOOK_MANAGED_CATEGORIES: ${WEBHOOK_MANAGED_CATEGORIES:-}
+      WEBHOOK_CATEGORY_MAX_AGE: ${WEBHOOK_CATEGORY_MAX_AGE:-}
+      WEBHOOK_CATEGORY_IDLE_TTL: ${WEBHOOK_CATEGORY_IDLE_TTL:-}
+      WEBHOOK_CATEGORY_ENTRY_LIMIT: ${WEBHOOK_CATEGORY_ENTRY_LIMIT:-}
       WEBHOOK_API_KEYS: ${WEBHOOK_API_KEYS:-}
       WEBHOOK_API_KEY_HASHES: ${WEBHOOK_API_KEY_HASHES:-}
       WEBHOOK_AUTH_EXEMPT: ${WEBHOOK_AUTH_EXEMPT:-}
@@ -41,7 +45,7 @@ services:
       valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats"]
+      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats?category=default"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -81,7 +85,7 @@ services:
       valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats"]
+      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats?category=cfg"]
       interval: 10s
       timeout: 5s
       retries: 5

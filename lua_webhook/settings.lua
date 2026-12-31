@@ -61,6 +61,10 @@ local function _build_allowed_override_map()
         "PREFIX",
         "DEFAULT_CATEGORY",
         "DEFAULT_TTL",
+        "MANAGED_CATEGORIES",
+        "CATEGORY_MAX_AGE",
+        "CATEGORY_IDLE_TTL",
+        "CATEGORY_ENTRY_LIMIT",
         "MAX_BODY_SIZE",
         "TOTAL_PAYLOAD_LIMIT",
         "RECALC_INTERVAL",
@@ -126,10 +130,25 @@ local function _apply_overrides(settings, overrides)
 end
 
 function M.load()
+    local max_age_raw = _env_str("WEBHOOK_CATEGORY_MAX_AGE")
+    local idle_raw = _env_str("WEBHOOK_CATEGORY_IDLE_TTL")
+    local entry_limit_raw = _env_str("WEBHOOK_CATEGORY_ENTRY_LIMIT")
+    local managed_raw = _env_str("WEBHOOK_MANAGED_CATEGORIES")
+    if managed_raw and not ({ ["true"] = true, ["false"] = true, ["1"] = true, ["0"] = true })[string.lower(managed_raw)] then
+        error("Invalid WEBHOOK_MANAGED_CATEGORIES")
+    end
+    if (max_age_raw and not tonumber(max_age_raw)) or (idle_raw and not tonumber(idle_raw))
+        or (entry_limit_raw and not tonumber(entry_limit_raw)) then
+        error("Invalid category lifecycle duration")
+    end
     local settings = {
         PREFIX = _normalize_prefix(_env_str("WEBHOOK_PREFIX") or "webhook:"),
         DEFAULT_CATEGORY = _env_str("WEBHOOK_DEFAULT_CATEGORY") or "default",
         DEFAULT_TTL = _env_num("WEBHOOK_DEFAULT_TTL") or 259200, -- 3 days
+        MANAGED_CATEGORIES = _env_bool_true("WEBHOOK_MANAGED_CATEGORIES"),
+        CATEGORY_MAX_AGE = tonumber(max_age_raw) or 86400,
+        CATEGORY_IDLE_TTL = tonumber(idle_raw) or 3600,
+        CATEGORY_ENTRY_LIMIT = tonumber(entry_limit_raw) or 100,
         MAX_BODY_SIZE = _env_num("WEBHOOK_MAX_BODY_SIZE") or (1024 * 1024), -- 1 MB
         TOTAL_PAYLOAD_LIMIT = _env_num("WEBHOOK_TOTAL_PAYLOAD_LIMIT") or (50 * 1024 * 1024), -- 50 MB
         RECALC_INTERVAL = _env_num("WEBHOOK_RECALC_INTERVAL") or 300, -- seconds
@@ -199,6 +218,14 @@ function M.load()
     end
 
     settings.PREFIX = _normalize_prefix(settings.PREFIX)
+    if type(settings.MANAGED_CATEGORIES) ~= "boolean" then error("Invalid MANAGED_CATEGORIES") end
+    for _, key in ipairs({ "CATEGORY_MAX_AGE", "CATEGORY_IDLE_TTL", "CATEGORY_ENTRY_LIMIT" }) do
+        local value = settings[key]
+        if type(value) ~= "number" or value < 1 or value ~= math.floor(value) then
+            error("Invalid " .. key)
+        end
+    end
+    if settings.CATEGORY_IDLE_TTL < 5 then error("CATEGORY_IDLE_TTL must be at least 5 seconds") end
 
     -- Internal key prefixes.
     -- These default to underscore-prefixed names to avoid collisions with user categories.
@@ -226,6 +253,10 @@ function M.load()
 
         DEFAULT_CATEGORY = settings.DEFAULT_CATEGORY,
         DEFAULT_TTL = settings.DEFAULT_TTL,
+        MANAGED_CATEGORIES = settings.MANAGED_CATEGORIES,
+        CATEGORY_MAX_AGE = settings.CATEGORY_MAX_AGE,
+        CATEGORY_IDLE_TTL = settings.CATEGORY_IDLE_TTL,
+        CATEGORY_ENTRY_LIMIT = settings.CATEGORY_ENTRY_LIMIT,
         MAX_BODY_SIZE = settings.MAX_BODY_SIZE,
         TOTAL_PAYLOAD_LIMIT = settings.TOTAL_PAYLOAD_LIMIT,
 
@@ -235,6 +266,7 @@ function M.load()
         INDEX_KEY = settings.PREFIX .. "_index",
         INDEX_CAT_PREFIX = settings.PREFIX .. "_index:",
         CATEGORY_COUNT_KEY = settings.PREFIX .. "_categories",
+        CATEGORY_LIFECYCLE_PREFIX = settings.PREFIX .. "_category_lifecycle:",
 
         RATE_LIMIT_PREFIX = settings.PREFIX .. "_rl:",
 

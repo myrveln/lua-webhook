@@ -8,7 +8,7 @@ A high-performance, RESTful webhook storage service built with OpenResty/Nginx a
 
 - 🚀 **RESTful API** - Clean, intuitive REST endpoints
 - 📦 **Batch Operations** - Create or delete multiple webhooks in one request
-- 🔍 **Full-Text Search** - Search across all webhook payloads
+- 🔍 **Full-Text Search** - Search webhook payloads in a category
 - 📊 **Statistics** - Real-time storage and usage metrics
 - ⏰ **TTL Management** - Automatic expiration with configurable time-to-live
 - 🔔 **Callback URLs** - Store and manage callback URLs (for external workers/integrations)
@@ -20,7 +20,7 @@ A high-performance, RESTful webhook storage service built with OpenResty/Nginx a
 - 📈 **Response Headers** - Storage metrics in HTTP headers
 - 🔄 **Webhook Replay** - Replay webhooks to recreate them with new keys
 - 📤 **Export/Import** - Backup and restore webhooks with full data preservation
-- 📡 **Realtime Events** - Valkey/Redis pub/sub (`webhook:events`) and WebSocket stream (`GET /webhook/_ws`)
+- 📡 **Realtime Events** - Valkey/Redis pub/sub and category-scoped WebSocket streams
 - 📊 **Prometheus Metrics** - Built-in metrics endpoint for monitoring
 
 ## Requirements
@@ -28,7 +28,7 @@ A high-performance, RESTful webhook storage service built with OpenResty/Nginx a
 - [OpenResty](https://openresty.org/) (or Nginx with Lua support)
 - Valkey 7.2+ (or Redis 3.0+)
 - `lua-resty-redis` library (included with OpenResty)
-- `lua-cjson` library (included with OpenResty)
+- `lua-cjson`, `resty.random` and `resty.string` libraries (included with OpenResty)
 
 ## Installation
 
@@ -85,6 +85,7 @@ Common variables:
 - `WEBHOOK_REDIS_HOST`, `WEBHOOK_REDIS_PORT`
 - `WEBHOOK_DEFAULT_CATEGORY`, `WEBHOOK_DEFAULT_TTL`, `WEBHOOK_MAX_BODY_SIZE`, `WEBHOOK_TOTAL_PAYLOAD_LIMIT`
 - `WEBHOOK_API_KEYS`, `WEBHOOK_AUTH_EXEMPT` (for auth)
+- `WEBHOOK_MANAGED_CATEGORIES`, `WEBHOOK_CATEGORY_MAX_AGE`, `WEBHOOK_CATEGORY_IDLE_TTL`, `WEBHOOK_CATEGORY_ENTRY_LIMIT` (optional category expiry)
 
 Advanced (internal key prefixes):
 
@@ -118,6 +119,50 @@ https://your-domain.com/webhook
 ```
 
 ### Endpoints
+
+The root `/webhook` uses only the configured default category; it does not
+list categories. Search, statistics, export, import and WebSockets must
+specify a category. This is a breaking change for clients using the old global
+endpoints. Prometheus metrics remain aggregate and do not contain category
+names or record keys.
+
+#### Managed temporary categories
+
+Set `WEBHOOK_MANAGED_CATEGORIES=true` to require non-default categories to be
+created by the API. This mode is off by default; enabling it rejects existing
+unmanaged non-default categories, so use a separate deployment or migrate
+clients deliberately.
+
+```http
+POST /webhook/_categories
+POST /webhook/:category/_heartbeat
+```
+
+Creation returns a random category together with `expires_at` and
+`hard_expires_at` Unix timestamps. The category is a bearer capability: anyone
+who knows it can read, modify and delete its records. Keep it out of access
+logs, referrers and monitoring. The default category remains unmanaged and
+must not be treated as private.
+
+Defaults are a 24-hour hard lifetime (`WEBHOOK_CATEGORY_MAX_AGE=86400`), a
+one-hour idle lifetime (`WEBHOOK_CATEGORY_IDLE_TTL=3600`, minimum 5 seconds),
+and 100 records (`WEBHOOK_CATEGORY_ENTRY_LIMIT=100`). A category-scoped
+WebSocket automatically renews the idle deadline while connected; other
+clients may send heartbeats. WebSocket clients must respond to ping frames; unresponsive connections stop
+renewing the lease. After the last viewer or heartbeat stops, the
+category and its records expire at the idle deadline, never later than the
+hard deadline. Shorter requested record TTLs are respected. Creating beyond
+the record limit returns 429; deleting or expiring a record frees its slot.
+Batch and import operations report individual failures.
+An infrastructure error can leave records stored despite an error response,
+including records not yet indexed. Such managed records still expire; check
+the category and, if necessary, trusted Redis storage before retrying.
+
+These are record limits, not an activity-history limit. Data may remain in
+Valkey snapshots and backups, and global index metadata is cleaned lazily.
+Lua scripting and the Redis `TIME` command must be available. Rate-limit
+category creation and requests at the proxy, and test with isolated storage
+before enabling the mode.
 
 #### Create Webhook
 ```http
@@ -277,8 +322,8 @@ DELETE /webhook/:category/_batch
 
 #### Search Webhooks
 ```http
-GET /webhook/_search?q=searchterm
-GET /webhook/_search?q=searchterm&limit=100&cursor=...&include_payload=false
+GET /webhook/_search?category=orders&q=searchterm
+GET /webhook/_search?category=orders&q=searchterm&limit=100&cursor=...&include_payload=false
 ```
 
 **Response:**
@@ -343,7 +388,7 @@ The service will hash the presented key and compare to the allowlist.
 
 #### Get Statistics
 ```http
-GET /webhook/_stats
+GET /webhook/_stats?category=orders
 ```
 
 **Response:**
@@ -354,9 +399,7 @@ GET /webhook/_stats
   "storage_limit_bytes": 52428800,
   "storage_used_percent": 2,
   "categories": {
-    "orders": 20,
-    "products": 15,
-    "default": 7
+    "orders": 42
   },
   "oldest_webhook": "orders:1768400000:xyz...",
   "newest_webhook": "orders:1768418049:abc...",
@@ -393,7 +436,7 @@ POST /webhook/:category/:key/_replay
 
 #### Export Webhooks
 ```http
-GET /webhook/_export           # Export all webhooks
+GET /webhook/_export?category=orders
 GET /webhook/:category/_export  # Export specific category
 ```
 
@@ -422,7 +465,7 @@ GET /webhook/:category/_export  # Export specific category
 
 #### Import Webhooks
 ```http
-POST /webhook/_import
+POST /webhook/_import?category=orders
 ```
 
 **Request Body:**
@@ -430,10 +473,13 @@ POST /webhook/_import
 {
   "version": "1.0",
   "exported_at": "2026-01-14T19:30:00",
-  "category": "all",
+  "category": "orders",
   "webhooks": [...]
 }
 ```
+
+Every imported record must name the requested category; records naming another
+category are rejected.
 
 **Response:**
 ```json
@@ -567,12 +613,12 @@ curl https://your-domain.com/webhook/orders/orders:1768418049:abc123...
 
 ### Search for webhooks
 ```bash
-curl "https://your-domain.com/webhook/_search?q=12345"
+curl "https://your-domain.com/webhook/_search?category=orders&q=12345"
 ```
 
 ### Get statistics
 ```bash
-curl https://your-domain.com/webhook/_stats
+curl 'https://your-domain.com/webhook/_stats?category=orders'
 ```
 
 ### Batch create
@@ -591,18 +637,14 @@ curl -X POST https://your-domain.com/webhook/orders/orders:1768418049:abc123/_re
 
 ### Export webhooks
 ```bash
-# Export all webhooks
-curl https://your-domain.com/webhook/_export > backup.json
-
-# Export specific category
 curl https://your-domain.com/webhook/orders/_export > orders_backup.json
 ```
 
 ### Import webhooks
 ```bash
-curl -X POST https://your-domain.com/webhook/_import \
+curl -X POST 'https://your-domain.com/webhook/_import?category=orders' \
   -H "Content-Type: application/json" \
-  -d @backup.json
+  -d @orders_backup.json
 ```
 
 ### Get Prometheus metrics
@@ -613,7 +655,7 @@ curl https://your-domain.com/webhook/_metrics
 ### Subscribe to events (WebSocket or Pub/Sub)
 ```bash
 # Option A: WebSocket stream
-# Connect to: ws(s)://your-domain.com/webhook/_ws
+# Connect to: ws(s)://your-domain.com/webhook/_ws?category=orders
 
 # Option B: Valkey/Redis Pub/Sub
 valkey-cli SUBSCRIBE webhook:events  # compatible with redis-cli
@@ -633,11 +675,17 @@ valkey-cli SUBSCRIBE webhook:events  # compatible with redis-cli
 
 ## Event Integration (WebSocket + Pub/Sub)
 
-Webhook events are published to Valkey/Redis pub/sub channel `webhook:events`.
+Webhook events are published to the Valkey/Redis pub/sub channel
+`<WEBHOOK_PREFIX>events` (`webhook:events` by default). Changing the prefix
+also changes the event channel, isolating deployments that share Valkey.
 
-If you prefer a browser/client-friendly interface, the service also exposes a WebSocket endpoint that streams the same JSON messages:
+The Redis channel is global and must be restricted to trusted backend clients.
+The WebSocket endpoint filters events server-side to the requested category:
 
-- `GET /webhook/_ws`
+- `GET /webhook/_ws?category=orders`
+
+Pub/sub and WebSocket events are transient: they do not supply a durable
+activity history or report every failed request.
 
 ### Event Types
 
@@ -652,8 +700,8 @@ If you prefer a browser/client-friendly interface, the service also exposes a We
 ```javascript
 // If API-key auth is enabled and you need a browser client, pass the key
 // via query string (browsers can't set custom WS headers):
-//   wss://your-domain.com/webhook/_ws?api_key=YOUR_KEY
-const ws = new WebSocket('wss://your-domain.com/webhook/_ws');
+//   wss://your-domain.com/webhook/_ws?category=orders&api_key=YOUR_KEY
+const ws = new WebSocket('wss://your-domain.com/webhook/_ws?category=orders');
 
 ws.onmessage = (evt) => {
   const event = JSON.parse(evt.data);
@@ -662,6 +710,9 @@ ws.onmessage = (evt) => {
 ```
 
 **Node.js with Socket.IO:**
+
+This example receives every category and must not be exposed to untrusted
+clients without server-side category authorization.
 ```javascript
 const redis = require('redis');
 const io = require('socket.io')(server);

@@ -62,8 +62,8 @@ run_mode() {
     noauth)
       compose_down
       compose_up WEBHOOK_API_KEYS= WEBHOOK_AUTH_EXEMPT=
-      wait_for_http_200 "${BASE_URL}/_stats"
-      wait_for_http_200 "${BASE_URL_CONFIG}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
+      wait_for_http_200 "${BASE_URL_CONFIG}/_stats?category=cfg"
       BASE_URL="$BASE_URL" BASE_URL_CONFIG="$BASE_URL_CONFIG" \
         WEBHOOK_TEST_CONFIG_API_KEY="$TEST_CONFIG_API_KEY" \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_webhook.py test_events.py test_ws.py test_config.py
@@ -73,8 +73,8 @@ run_mode() {
     auth)
       compose_down
       compose_up WEBHOOK_API_KEYS="$TEST_API_KEY" WEBHOOK_AUTH_EXEMPT=_stats
-      wait_for_http_200 "${BASE_URL}/_stats"
-      wait_for_http_200 "${BASE_URL_CONFIG}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
+      wait_for_http_200 "${BASE_URL_CONFIG}/_stats?category=cfg"
       BASE_URL="$BASE_URL" BASE_URL_CONFIG="$BASE_URL_CONFIG" \
         WEBHOOK_TEST_API_KEY="$TEST_API_KEY" \
         WEBHOOK_TEST_CONFIG_API_KEY="$TEST_CONFIG_API_KEY" \
@@ -85,7 +85,7 @@ run_mode() {
     cors)
       compose_down
       compose_up WEBHOOK_API_KEYS="$TEST_API_KEY" WEBHOOK_AUTH_EXEMPT=_stats WEBHOOK_CORS_ALLOW_ORIGIN='*'
-      wait_for_http_200 "${BASE_URL}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
       BASE_URL="$BASE_URL" WEBHOOK_TEST_API_KEY="$TEST_API_KEY" WEBHOOK_TEST_OPTIN=cors \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_optin_cors.py
       compose_down
@@ -96,7 +96,7 @@ run_mode() {
       compose_up WEBHOOK_API_KEYS="$TEST_API_KEY" WEBHOOK_AUTH_EXEMPT=_stats \
         WEBHOOK_RATE_LIMIT_ENABLED=true WEBHOOK_RATE_LIMIT_WINDOW_S=60 WEBHOOK_RATE_LIMIT_MAX_REQUESTS=3 \
         WEBHOOK_RATE_LIMIT_EXEMPT=_stats,_metrics
-      wait_for_http_200 "${BASE_URL}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
       BASE_URL="$BASE_URL" WEBHOOK_TEST_API_KEY="$TEST_API_KEY" WEBHOOK_TEST_OPTIN=rate_limit \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_optin_rate_limit.py
       compose_down
@@ -107,7 +107,7 @@ run_mode() {
       local hash
       hash=$($PY_BIN -c "import hashlib; print(hashlib.sha256(b'${TEST_API_KEY}').hexdigest())")
       compose_up WEBHOOK_API_KEYS= WEBHOOK_AUTH_EXEMPT=_stats WEBHOOK_API_KEY_HASHES="$hash"
-      wait_for_http_200 "${BASE_URL}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
       BASE_URL="$BASE_URL" WEBHOOK_TEST_API_KEY="$TEST_API_KEY" WEBHOOK_TEST_OPTIN=hash_auth \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_optin_hash_auth.py
       compose_down
@@ -116,7 +116,7 @@ run_mode() {
     callback_allowlist)
       compose_down
       compose_up WEBHOOK_API_KEYS="$TEST_API_KEY" WEBHOOK_AUTH_EXEMPT=_stats WEBHOOK_CALLBACK_URL_ALLOWLIST=example.com
-      wait_for_http_200 "${BASE_URL}/_stats"
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
       BASE_URL="$BASE_URL" WEBHOOK_TEST_API_KEY="$TEST_API_KEY" WEBHOOK_TEST_OPTIN=callback_allowlist \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_optin_callback_allowlist.py
       compose_down

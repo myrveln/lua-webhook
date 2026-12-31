@@ -3,7 +3,7 @@
 
 The service publishes JSON events to the Valkey/Redis Pub/Sub channel
 `webhook:events`. Clients can consume this channel directly, and the WebSocket
-endpoint (`GET /webhook/_ws`) bridges the same channel to WS clients.
+endpoint (`GET /webhook/_ws?category=...`) filters this channel for WS clients.
 
 These tests validate the Pub/Sub publishing behavior.
 """
