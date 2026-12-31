@@ -2,10 +2,9 @@
 """WebSocket endpoint tests.
 
 These tests validate the real WebSocket stream at:
-  GET /webhook/_ws
+  GET /webhook/_ws?category=ws
 
-The server streams the same JSON events it publishes to Valkey/Redis pub/sub
-channel `webhook:events`.
+The server filters the Valkey/Redis `webhook:events` channel to that category.
 
 No pytest-asyncio plugin is required; tests use asyncio.run().
 """
@@ -40,7 +39,7 @@ def _ws_url() -> str:
     parsed = urlparse(BASE_URL)
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     base_path = (parsed.path or "/webhook").rstrip("/")
-    return f"{ws_scheme}://{parsed.netloc}{base_path}/_ws"
+    return f"{ws_scheme}://{parsed.netloc}{base_path}/_ws?category=ws"
 
 
 async def _recv_json(ws: websockets.WebSocketClientProtocol, timeout_s: float = 5.0) -> dict:
@@ -104,9 +103,19 @@ def test_websocket_receives_created_event() -> None:
                     timeout=5,
                 )
 
+            def _create_other() -> None:
+                resp = requests.post(
+                    f"{BASE_URL}/ws-other",
+                    json={"ws": "private"},
+                    headers=http_headers,
+                    timeout=5,
+                )
+                assert resp.status_code == 200
+
             loop = asyncio.get_running_loop()
             noise_key: str = await loop.run_in_executor(None, _create_noise)
             await loop.run_in_executor(None, _delete, noise_key)
+            await loop.run_in_executor(None, _create_other)
             resp: requests.Response = await loop.run_in_executor(None, _create)
             assert resp.status_code == 200
             created_key = resp.json()["key"]
@@ -118,6 +127,7 @@ def test_websocket_receives_created_event() -> None:
                     raise AssertionError("Timed out waiting for webhook.created over WebSocket")  # pragma: no cover
 
                 event = await _recv_json(ws, timeout_s=min(remaining, 5.0))
+                assert event.get("data", {}).get("category") == "ws"
                 if event.get("type") != "webhook.created":
                     continue
                 if event.get("data", {}).get("key") != created_key:

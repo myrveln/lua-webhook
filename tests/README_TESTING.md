@@ -25,6 +25,7 @@ make test all
 # Run a single mode
 make test noauth
 make test auth
+make test managed
 make test cors
 make test rate_limit
 make test hash_auth
@@ -53,7 +54,8 @@ Notes:
 
 - `test_webhook.py`, `test_events.py`, and `test_ws.py` automatically include `X-API-Key` on all requests if you set `WEBHOOK_TEST_API_KEY`. This allows running the same functional suite against an auth-enabled deployment.
 - `test_events.py` consumes Valkey/Redis Pub/Sub on the `webhook:events` channel. With the default Compose stack, this is available on `localhost:6379`. If you run Valkey elsewhere, set `WEBHOOK_REDIS_HOST`/`WEBHOOK_REDIS_PORT`.
-- `test_ws.py` validates the real WebSocket endpoint at `GET /webhook/_ws`, which streams the same events as the Pub/Sub channel.
+- `test_ws.py` validates the category-scoped WebSocket endpoint at `GET /webhook/_ws?category=ws`.
+- `make test managed` starts an additional isolated-prefix service on port 8082 with short category leases and runs `test_category_lifecycle.py`. It also uses the default service on port 8080 and Valkey on port 6379.
 
 ## Run Tests With Authentication Enabled
 
@@ -71,7 +73,7 @@ Quick checks:
 
 ```bash
 # _stats should be reachable without a key
-curl -fsS http://localhost:8080/webhook/_stats
+curl -fsS 'http://localhost:8080/webhook/_stats?category=default'
 
 # Other endpoints should require a key
 curl -i http://localhost:8080/webhook

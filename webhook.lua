@@ -5,11 +5,13 @@ local redis = require "resty.redis"
 local settings = require "lua_webhook.settings"
 local cors = require "lua_webhook.cors"
 local redis_client = require "lua_webhook.redis_client"
+local lifecycle = require "lua_webhook.category_lifecycle"
 
 local CFG = settings.load()
 local SETTINGS = CFG.SETTINGS
 
 local PREFIX = CFG.PREFIX                           -- prefix for all keys
+local EVENT_CHANNEL = PREFIX .. "events"
 local CALLBACK_PREFIX = CFG.CALLBACK_PREFIX         -- prefix for callback URLs
 local METRICS_PREFIX = CFG.METRICS_PREFIX           -- prefix for metrics
 local WEBSOCKET_PREFIX = CFG.WEBSOCKET_PREFIX       -- prefix for WebSocket subscriptions
@@ -85,6 +87,15 @@ local MODULE_AUTH_API_KEYS = _coerce_string_list(SETTINGS.AUTH_API_KEYS)
 local MODULE_AUTH_EXEMPT = _coerce_string_list(SETTINGS.AUTH_EXEMPT)
 local AUTH_API_KEYS_ENV = SETTINGS.AUTH_API_KEYS_ENV
 local AUTH_EXEMPT_ENV = SETTINGS.AUTH_EXEMPT_ENV or ""
+
+-- Headers that must never be stored (security-sensitive).
+local SENSITIVE_HEADERS = {
+    ["authorization"]      = true,
+    ["x-api-key"]          = true,
+    ["cookie"]             = true,
+    ["set-cookie"]         = true,
+    ["proxy-authorization"]= true,
+}
 
 local function _trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -597,7 +608,37 @@ local function send_json(status, tbl, headers)
 end
 
 local function iso8601_timestamp()
-    return os.date("!%Y-%m-%dT%H:%M:%S") -- UTC time
+    local now = ngx.now()
+    local sec = math.floor(now)
+    local ms = math.floor((now - sec) * 1000)
+    return os.date("!%Y-%m-%dT%H:%M:%S", sec) .. string.format(".%03dZ", ms)
+end
+
+local function _normalize_request_method(method)
+    local m = tostring(method or "POST"):upper()
+    if #m > 16 then
+        m = m:sub(1, 16)
+    end
+    if not m:match("^[A-Z]+$") then
+        return "POST"
+    end
+    return m
+end
+
+local function _capture_request_headers()
+    local raw = ngx.req.get_headers()
+    local out = {}
+    for k, v in pairs(raw) do
+        local lower_k = tostring(k):lower()
+        if not SENSITIVE_HEADERS[lower_k] then
+            if type(v) == "table" then
+                out[lower_k] = table.concat(v, ", ")
+            else
+                out[lower_k] = tostring(v)
+            end
+        end
+    end
+    return out
 end
 
 local function get_total_size(red)
@@ -655,9 +696,54 @@ local function lazy_recalc_total_size(red)
     return sum
 end
 
+local function get_category_stats(red, category)
+    local members, err = zscan_members(red, _index_key_for_category(category))
+    if not members then return nil, err end
+    local keys = {}
+    for i, member in ipairs(members) do keys[i] = PREFIX .. member end
+    local values, read_err = mget_chunked(red, keys)
+    if not values then return nil, read_err end
+
+    local count, total_size = 0, 0
+    local oldest_key, newest_key, oldest_time, newest_time
+    for i, value in ipairs(values) do
+        local key = members[i]
+        if key:sub(1, #category + 1) ~= category .. ":" then
+            return nil, "Category index contains a foreign key"
+        end
+        if value == ngx.null then
+            _index_remove(red, category, key)
+        else
+            local decoded = cjson.decode(value)
+            if type(decoded) ~= "table" or decoded.category ~= category then
+                return nil, "Invalid category record"
+            end
+            count = count + 1
+            total_size = total_size + (tonumber(decoded.size) or #value)
+            local timestamp = _parse_key_timestamp(key)
+            if timestamp and (not oldest_time or timestamp < oldest_time) then
+                oldest_key, oldest_time = key, timestamp
+            end
+            if timestamp and (not newest_time or timestamp > newest_time) then
+                newest_key, newest_time = key, timestamp
+            end
+        end
+    end
+    return {
+        total_webhooks = count,
+        total_size_bytes = total_size,
+        storage_limit_bytes = TOTAL_PAYLOAD_LIMIT,
+        storage_used_percent = math.floor((total_size / TOTAL_PAYLOAD_LIMIT) * 100),
+        categories = count > 0 and { [category] = count } or {},
+        oldest_webhook = oldest_key,
+        newest_webhook = newest_key,
+        oldest_timestamp = oldest_time and os.date("!%Y-%m-%dT%H:%M:%S", oldest_time) or nil,
+        newest_timestamp = newest_time and os.date("!%Y-%m-%dT%H:%M:%S", newest_time) or nil
+    }
+end
+
 local function get_stats(red)
     local total_size = lazy_recalc_total_size(red)
-
     local count = tonumber(red:zcard(INDEX_KEY)) or 0
     local categories = {}
     do
@@ -674,7 +760,6 @@ local function get_stats(red)
             end
         end
     end
-
     local oldest_key
     local newest_key
     local oldest_time
@@ -888,13 +973,15 @@ local function get_prometheus_metrics(red)
 end
 
 local function export_webhooks(red, category_filter)
-    local zkey = category_filter and _index_key_for_category(category_filter) or INDEX_KEY
-    local members = zscan_members(red, zkey)
+    local zkey = _index_key_for_category(category_filter)
+    local members, scan_err = zscan_members(red, zkey)
+    if not members then return nil, scan_err end
     local export_data = {
         version = "1.0",
         exported_at = iso8601_timestamp(),
-        category = category_filter or "all",
-        webhooks = {}
+        category = category_filter,
+        webhooks = {},
+        total_exported = 0
     }
 
     if not members or #members == 0 then
@@ -903,15 +990,20 @@ local function export_webhooks(red, category_filter)
 
     local redis_keys = {}
     for i, k in ipairs(members) do
+        if k:sub(1, #category_filter + 1) ~= category_filter .. ":" then
+            return nil, "Category index contains a foreign key"
+        end
         redis_keys[i] = PREFIX .. k
     end
-    local vals = mget_chunked(red, redis_keys)
+    local vals, read_err = mget_chunked(red, redis_keys)
+    if not vals then return nil, read_err end
     if vals then
         for i, val in ipairs(vals) do
             local webhook_key = members[i]
             if val and val ~= ngx.null then
                 local ok, decoded = pcall(cjson.decode, val)
                 if ok and type(decoded) == "table" then
+                    if decoded.category ~= category_filter then return nil, "Invalid category record" end
                     local ttl = red:ttl(PREFIX .. webhook_key) or -1
                     table.insert(export_data.webhooks, {
                         key = webhook_key,
@@ -921,6 +1013,8 @@ local function export_webhooks(red, category_filter)
                         payload = decoded.payload,
                         callback_url = _get_callback_url(red, webhook_key)
                     })
+                else
+                    return nil, "Invalid stored webhook"
                 end
             else
                 _index_remove(red, nil, webhook_key)
@@ -932,7 +1026,7 @@ local function export_webhooks(red, category_filter)
     return export_data
 end
 
-local function import_webhooks(red, import_data)
+local function import_webhooks(red, import_data, category)
     if type(import_data) ~= "table" or not import_data.webhooks then
         return nil, "Invalid import format"
     end
@@ -947,56 +1041,77 @@ local function import_webhooks(red, import_data)
     local current_total = lazy_recalc_total_size(red)
 
     for idx, webhook in ipairs(import_data.webhooks) do
-        if type(webhook) == "table" and webhook.payload and webhook.category then
-            local payload_json = cjson.encode(webhook.payload)
-            local ttl = tonumber(webhook.ttl) or DEFAULT_TTL
-            if ttl <= 0 then ttl = DEFAULT_TTL end
+        if type(webhook) == "table" and webhook.payload and webhook.category == category then
+            local import_category = webhook.category
+            local valid_category = type(import_category) == "string"
+                and import_category ~= ""
+                and import_category:sub(1, 1) ~= "_"
+                and #import_category <= 64
+                and import_category:match("^[A-Za-z0-9][A-Za-z0-9_%-%.,]*$") ~= nil
 
-            if current_total + #payload_json > TOTAL_PAYLOAD_LIMIT then
+            if not valid_category then
                 table.insert(results.failed, {
                     index = idx,
-                    error = "Storage limit reached",
-                    error_code = "STORAGE_LIMIT_EXCEEDED"
+                    error = "Invalid category format"
                 })
                 results.total_failed = results.total_failed + 1
             else
 
-                local created_at = webhook.created_at or iso8601_timestamp()
-                local key = PREFIX .. webhook.category .. ":" .. ngx.time() .. ":" .. idx .. ":" .. ngx.md5(payload_json)
+                local payload_json = cjson.encode(webhook.payload)
+                local ttl = tonumber(webhook.ttl) or DEFAULT_TTL
+                if ttl <= 0 then ttl = DEFAULT_TTL end
 
-                local store_data = {
-                    created_at = created_at,
-                    category = webhook.category,
-                    payload = webhook.payload,
-                    size = #payload_json
-                }
-
-                local ok, err = red:set(key, cjson.encode(store_data), "EX", ttl)
-                if ok then
-                    update_total_size(red, #payload_json)
-                    current_total = current_total + #payload_json
-
-                    local webhook_key = string.gsub(key, "^" .. PREFIX, "")
-                    _index_add(red, webhook.category, webhook_key)
-
-                    -- Restore callback URL if present
-                    if webhook.callback_url then
-                        _set_callback_url(red, webhook_key, webhook.callback_url, ttl)
-                    end
-
-                    table.insert(results.imported, {
-                        index = idx,
-                        key = webhook_key,
-                        category = webhook.category
-                    })
-                    results.total_imported = results.total_imported + 1
-                else
+                if current_total + #payload_json > TOTAL_PAYLOAD_LIMIT then
                     table.insert(results.failed, {
                         index = idx,
-                        error = "Failed to import",
-                        details = err
+                        error = "Storage limit reached",
+                        error_code = "STORAGE_LIMIT_EXCEEDED"
                     })
                     results.total_failed = results.total_failed + 1
+                else
+
+                    local created_at = webhook.created_at or iso8601_timestamp()
+                    local key = PREFIX .. import_category .. ":" .. ngx.time() .. ":" .. idx .. ":" .. ngx.md5(payload_json)
+
+                    local store_data = {
+                        created_at = created_at,
+                        category = import_category,
+                        payload = webhook.payload,
+                        size = #payload_json,
+                        request_method = "IMPORT"
+                    }
+
+                    local webhook_key = key:sub(#PREFIX + 1)
+                    local stored_ttl, err = lifecycle.store(red, CFG, import_category, webhook_key,
+                        cjson.encode(store_data), ttl)
+                    if stored_ttl then
+                        update_total_size(red, #payload_json)
+                        current_total = current_total + #payload_json
+
+                        local indexed, index_err = _index_add(red, import_category, webhook_key)
+                        if not indexed then return nil, index_err, 503 end
+
+                        -- Restore callback URL if present
+                        if webhook.callback_url then
+                            local callback_ok, callback_err = _set_callback_url(red, webhook_key, webhook.callback_url, stored_ttl)
+                            if not callback_ok then return nil, callback_err, 503 end
+                        end
+
+                        table.insert(results.imported, {
+                            index = idx,
+                            key = webhook_key,
+                            category = import_category
+                        })
+                        results.total_imported = results.total_imported + 1
+                    else
+                        table.insert(results.failed, {
+                            index = idx,
+                            error = "Failed to import",
+                            error_code = err == "FULL" and "CATEGORY_FULL" or "REDIS_ERROR",
+                            details = err
+                        })
+                        results.total_failed = results.total_failed + 1
+                    end
                 end
             end
         else
@@ -1019,11 +1134,11 @@ local function publish_websocket_event(red, event_type, data)
     }
 
     -- Publish to Redis pub/sub channel
-    red:publish("webhook:events", cjson.encode(event))
+    red:publish(EVENT_CHANNEL, cjson.encode(event))
 end
 
 local function _validate_category(category)
-    if not category or category == "" then
+    if type(category) ~= "string" or category == "" then
         return false, "Category is required"
     end
     if category:sub(1, 1) == "_" then
@@ -1100,8 +1215,12 @@ _del_callback_url = function(red, webhook_key)
 end
 
 _set_callback_url = function(red, webhook_key, callback_url, ttl)
+    local category = webhook_key:match("^([^:]+):")
+    if category and lifecycle.managed(CFG, category) then
+        return lifecycle.callback(red, CFG, category, webhook_key, callback_url)
+    end
     local k_new = CALLBACK_PREFIX .. webhook_key
-    red:set(k_new, callback_url, "EX", ttl)
+    return red:set(k_new, callback_url, "EX", ttl)
 end
 
 _index_key_for_category = function(category)
@@ -1119,9 +1238,13 @@ _index_add = function(red, category, webhook_key, score)
         local offset = (crc % 1000000) / 1000000
         score = (ts or ngx.time()) + offset
     end
+    if lifecycle.managed(CFG, category) then
+        return lifecycle.index(red, CFG, category, webhook_key, score)
+    end
     red:zadd(INDEX_KEY, score, webhook_key)
     red:zadd(_index_key_for_category(category), score, webhook_key)
     red:hincrby(CATEGORY_COUNT_KEY, category, 1)
+    return true
 end
 
 _index_remove = function(red, category, webhook_key)
@@ -1129,6 +1252,10 @@ _index_remove = function(red, category, webhook_key)
     if category and category ~= "" then
         red:zrem(_index_key_for_category(category), webhook_key)
         red:hincrby(CATEGORY_COUNT_KEY, category, -1)
+        if lifecycle.managed(CFG, category) then
+            local ok, err = red:hdel(lifecycle.key(CFG, category), "entry:" .. webhook_key)
+            if not ok then ngx.log(ngx.ERR, "category lifecycle cleanup failed: ", err) end
+        end
     else
         -- Best-effort removal when category is unknown: derive from key prefix.
         local cat = webhook_key:match("^([^:]+):")
@@ -1171,7 +1298,7 @@ local function _decode_index_withscores(res)
     return out
 end
 
-local function _load_webhook_objects(red, webhook_keys, include_payload)
+local function _load_webhook_objects(red, webhook_keys, include_payload, category)
     if not webhook_keys or #webhook_keys == 0 then
         return {}
     end
@@ -1185,9 +1312,7 @@ local function _load_webhook_objects(red, webhook_keys, include_payload)
     local ttls, terr = ttl_pipeline_chunked(red, redis_keys)
 
     local out = {}
-    if not vals then
-        return out
-    end
+    if not vals then return nil, err end
 
     for i, val in ipairs(vals) do
         local webhook_key = webhook_keys[i]
@@ -1196,6 +1321,9 @@ local function _load_webhook_objects(red, webhook_keys, include_payload)
             local ok, d = pcall(cjson.decode, val)
             if ok and type(d) == "table" then
                 decoded = d
+            end
+            if not decoded or decoded.category ~= category then
+                return nil, "Invalid category record"
             end
             local ttl = -1
             if ttls and ttls[i] ~= nil then
@@ -1206,6 +1334,7 @@ local function _load_webhook_objects(red, webhook_keys, include_payload)
                 ttl = ttl,
                 created_at = decoded and decoded.created_at or nil,
                 category = decoded and decoded.category or (webhook_key:match("^([^:]+):") or nil),
+                request_method = _normalize_request_method(decoded and decoded.request_method or "POST"),
             }
             if include_payload then
                 item.payload = decoded and decoded.payload or nil
@@ -1298,6 +1427,7 @@ local function _ensure_indexes(red)
             and not string.match(redis_key, "^" .. METRICS_PREFIX_FALLBACK)
             and not string.match(redis_key, "^" .. WEBSOCKET_PREFIX)
             and not string.match(redis_key, "^" .. WEBSOCKET_PREFIX_FALLBACK)
+            and not string.match(redis_key, "^" .. CFG.CATEGORY_LIFECYCLE_PREFIX)
             and not string.match(redis_key, "^" .. RATE_LIMIT_PREFIX) then
 
             local webhook_key = string.gsub(redis_key, "^" .. PREFIX, "")
@@ -1310,7 +1440,12 @@ local function _ensure_indexes(red)
                 end
                 local offset = (crc % 1000000) / 1000000
                 local score = ts + offset
-                _index_add(red, category, webhook_key, score)
+                local indexed, err = _index_add(red, category, webhook_key, score)
+                if not indexed and err ~= "EXPIRED" and err ~= "NOT_FOUND" then
+                    ngx.log(ngx.ERR, "category index rebuild failed: ", err)
+                    red:del(lock_key)
+                    return
+                end
             end
         end
     end
@@ -1532,9 +1667,54 @@ if AUTH_ENABLED and not AUTH_EXEMPT[category] then
     end
 end
 
+local scoped_category
+if category:sub(1, 1) ~= "_" then
+    scoped_category = category
+elseif category == "_search" or category == "_stats" or category == "_export"
+    or category == "_import" or category == "_ws" then
+    scoped_category = args.category
+end
+if scoped_category and _validate_category(scoped_category) then
+    local allowed, check_err = lifecycle.check(red, CFG, scoped_category)
+    if allowed == nil then
+        ngx.log(ngx.ERR, "category lifecycle check failed: ", check_err)
+        return send_json(503, { error = "Category storage unavailable", error_code = "REDIS_ERROR" })
+    end
+    if not allowed then
+        return send_json(404, { error = "Category expired or not found", error_code = "CATEGORY_NOT_FOUND" })
+    end
+end
+
 -- ===== POST =====
 if method == "POST" then
     increment_metric(red, "requests_post")
+
+    if category == "_categories" then
+        if not CFG.MANAGED_CATEGORIES or key_from_path then
+            return send_json(404, { error = "Not found", error_code = "NOT_FOUND" })
+        end
+        local created, create_err = lifecycle.create(red, CFG)
+        if not created then
+            ngx.log(ngx.ERR, "category creation failed: ", create_err)
+            return send_json(503, { error = "Could not create category", error_code = "REDIS_ERROR" })
+        end
+        return send_json(201, created)
+    end
+
+    if key_from_path == "_heartbeat" then
+        if not lifecycle.managed(CFG, category) or path_parts[4] then
+            return send_json(404, { error = "Not found", error_code = "NOT_FOUND" })
+        end
+        local state, touch_err = lifecycle.touch(red, CFG, category)
+        if not state then
+            if touch_err == "EXPIRED" then
+                return send_json(404, { error = "Category expired or not found", error_code = "CATEGORY_NOT_FOUND" })
+            end
+            ngx.log(ngx.ERR, "category heartbeat failed: ", touch_err)
+            return send_json(503, { error = "Category storage unavailable", error_code = "REDIS_ERROR" })
+        end
+        return send_json(200, state)
+    end
 
     -- Handle special endpoints
     if category == "_stats" or category == "_metrics" or category == "_export" then
@@ -1547,6 +1727,11 @@ if method == "POST" then
 
     -- POST /webhook/_import - import webhooks from backup
     if category == "_import" then
+        local import_category = args.category
+        local valid, category_err = _validate_category(import_category)
+        if not valid then
+            return send_json(400, { error = category_err, error_code = "INVALID_CATEGORY" })
+        end
         local body, err = read_request_body()
         if not body then
             return send_json(400, { error = "No import data received", error_code = "NO_BODY" })
@@ -1557,8 +1742,12 @@ if method == "POST" then
             return send_json(400, { error = "Invalid JSON in import data", error_code = "INVALID_JSON" })
         end
 
-        local results, import_err = import_webhooks(red, import_data)
+        local results, import_err, import_status = import_webhooks(red, import_data, import_category)
         if not results then
+            if import_status then
+                ngx.log(ngx.ERR, "import failed: ", import_err)
+                return send_json(import_status, { error = "Import storage unavailable", error_code = "REDIS_ERROR" })
+            end
             return send_json(400, { error = import_err, error_code = "INVALID_IMPORT_FORMAT" })
         end
 
@@ -1602,7 +1791,8 @@ if method == "POST" then
 
         -- Replay: create a new webhook with the same payload
         -- TTL from query params takes precedence, then body config, then default
-        local new_ttl = tonumber(args.ttl) or replay_config.ttl or DEFAULT_TTL
+        local new_ttl = tonumber(args.ttl) or tonumber(replay_config.ttl) or DEFAULT_TTL
+        if new_ttl <= 0 then new_ttl = DEFAULT_TTL end
         local new_category = args.category or replay_config.category or decoded.category
         do
             local ok_new_cat, new_cat_err = _validate_category(new_category)
@@ -1620,12 +1810,21 @@ if method == "POST" then
             category = new_category,
             payload = decoded.payload,
             size = #payload_json,
+            request_method = "REPLAY",
             replayed_from = key_from_path,
             original_created_at = decoded.created_at
         }
 
-        local ok, rerr = red:set(new_key, cjson.encode(store_data), "EX", new_ttl)
-        if not ok then
+        local generated_key = new_key:sub(#PREFIX + 1)
+        local stored_ttl, rerr = lifecycle.store(red, CFG, new_category, generated_key,
+            cjson.encode(store_data), new_ttl)
+        if not stored_ttl then
+            if rerr == "EXPIRED" then
+                return send_json(404, { error = "Category expired or not found", error_code = "CATEGORY_NOT_FOUND" })
+            end
+            if rerr == "FULL" then
+                return send_json(429, { error = "Category record limit reached", error_code = "CATEGORY_FULL" })
+            end
             return send_json(500, {
                 error = "Failed to replay webhook",
                 error_code = "REDIS_ERROR",
@@ -1635,15 +1834,23 @@ if method == "POST" then
 
         update_total_size(red, #payload_json)
 
-        local generated_key = string.gsub(new_key, "^" .. PREFIX, "")
-
-        _index_add(red, new_category, generated_key)
+        local indexed, index_err = _index_add(red, new_category, generated_key)
+        if not indexed then
+            ngx.log(ngx.ERR, "category indexing failed: ", index_err)
+            return send_json(503, { error = "Category indexing unavailable", error_code = "REDIS_ERROR" })
+        end
 
         -- Publish WebSocket event
         publish_websocket_event(red, "webhook.replayed", {
             key = generated_key,
             category = new_category,
             original_key = key_from_path
+        })
+        publish_websocket_event(red, "webhook.created", {
+            key = generated_key,
+            category = new_category,
+            created_at = created_at,
+            request_method = "REPLAY"
         })
 
         return send_json(200, {
@@ -1652,7 +1859,7 @@ if method == "POST" then
             original_key = key_from_path,
             created_at = created_at,
             category = new_category,
-            ttl = new_ttl,
+            ttl = stored_ttl,
             url = ngx.var.scheme .. "://" .. ngx.var.host .. "/webhook/" .. new_category .. "/" .. generated_key
         })
     end
@@ -1720,28 +1927,40 @@ if method == "POST" then
                         created_at = created_at,
                         category = category,
                         payload = item,
-                        size = #item_json
+                        size = #item_json,
+                        request_method = "BATCH"
                     }
 
-                    local ok, rerr = red:set(key, cjson.encode(store_data), "EX", ttl)
-                    if ok then
+                    local webhook_key = key:sub(#PREFIX + 1)
+                    local stored_ttl, rerr = lifecycle.store(red, CFG, category, webhook_key,
+                        cjson.encode(store_data), ttl)
+                    if stored_ttl then
                         update_total_size(red, #item_json)
                         current_total = current_total + #item_json
 
-                        local webhook_key = string.gsub(key, "^" .. PREFIX, "")
-                        _index_add(red, category, webhook_key)
+                        local indexed, index_err = _index_add(red, category, webhook_key)
+                        if not indexed then
+                            ngx.log(ngx.ERR, "category indexing failed: ", index_err)
+                            return send_json(503, { error = "Category indexing unavailable", error_code = "REDIS_ERROR" })
+                        end
 
                         table.insert(batch_results.success, {
                             index = idx,
                             key = webhook_key,
                             created_at = created_at
                         })
+                        publish_websocket_event(red, "webhook.created", {
+                            key = webhook_key,
+                            category = category,
+                            created_at = created_at,
+                            request_method = "BATCH"
+                        })
                         batch_results.total_created = batch_results.total_created + 1
                     else
                         table.insert(batch_results.failed, {
                             index = idx,
                             error = "Failed to store in Redis",
-                            error_code = "REDIS_ERROR",
+                            error_code = rerr == "FULL" and "CATEGORY_FULL" or "REDIS_ERROR",
                             details = rerr
                         })
                         batch_results.total_failed = batch_results.total_failed + 1
@@ -1796,11 +2015,21 @@ if method == "POST" then
         created_at = created_at,
         category = category,
         payload = payload,
-        size = #body
+        size = #body,
+        request_method = _normalize_request_method(method),
+        request_headers = _capture_request_headers(),
+        remote_addr = ngx.var.remote_addr or "unknown"
     }
 
-    local ok, rerr = red:set(key, cjson.encode(store_data), "EX", ttl)
-    if not ok then
+    local generated_key = key:sub(#PREFIX + 1)
+    local stored_ttl, rerr = lifecycle.store(red, CFG, category, generated_key, cjson.encode(store_data), ttl)
+    if not stored_ttl then
+        if rerr == "EXPIRED" then
+            return send_json(404, { error = "Category expired or not found", error_code = "CATEGORY_NOT_FOUND" })
+        end
+        if rerr == "FULL" then
+            return send_json(429, { error = "Category record limit reached", error_code = "CATEGORY_FULL" })
+        end
         return send_json(500, {
             error = "Failed to store in Redis: " .. (rerr or "unknown"),
             error_code = "REDIS_ERROR"
@@ -1809,12 +2038,19 @@ if method == "POST" then
 
     update_total_size(red, #body)
 
-    local generated_key = string.gsub(key, "^" .. PREFIX, "")  -- Remove prefix for URL
-    _index_add(red, category, generated_key)
+    local indexed, index_err = _index_add(red, category, generated_key)
+    if not indexed then
+        ngx.log(ngx.ERR, "category indexing failed: ", index_err)
+        return send_json(503, { error = "Category indexing unavailable", error_code = "REDIS_ERROR" })
+    end
 
     -- Store callback URL if provided
     if callback_url and type(callback_url) == "string" and callback_url ~= "" then
-        _set_callback_url(red, generated_key, callback_url, ttl)
+        local callback_ok, callback_err = _set_callback_url(red, generated_key, callback_url, stored_ttl)
+        if not callback_ok then
+            ngx.log(ngx.ERR, "callback storage failed: ", callback_err)
+            return send_json(503, { error = "Callback storage unavailable", error_code = "REDIS_ERROR" })
+        end
     end
     local total_size = get_total_size(red)
 
@@ -1825,7 +2061,8 @@ if method == "POST" then
     publish_websocket_event(red, "webhook.created", {
         key = generated_key,
         category = category,
-        created_at = created_at
+        created_at = created_at,
+        request_method = _normalize_request_method(method)
     })
 
     return send_json(200, {
@@ -1834,7 +2071,7 @@ if method == "POST" then
         created_at = created_at,
         category = category,
         url = ngx.var.scheme .. "://" .. ngx.var.host .. "/webhook/" .. category .. "/" .. generated_key,
-        ttl = ttl,
+        ttl = stored_ttl,
         callback_registered = callback_url ~= nil
     }, {
         ["X-Storage-Used"] = tostring(total_size),
@@ -1848,6 +2085,21 @@ elseif method == "GET" then
 
     -- GET /webhook/_ws - WebSocket event stream (bridges Valkey/Redis pub/sub channel `webhook:events`)
     if category == "_ws" then
+        local ws_category = args.category
+        local valid, category_err = _validate_category(ws_category)
+        if not valid then
+            return send_json(400, { error = category_err, error_code = "INVALID_CATEGORY" })
+        end
+        if lifecycle.managed(CFG, ws_category) then
+            local state, touch_err = lifecycle.touch(red, CFG, ws_category)
+            if not state then
+                if touch_err == "EXPIRED" then
+                    return send_json(404, { error = "Category expired or not found", error_code = "CATEGORY_NOT_FOUND" })
+                end
+                ngx.log(ngx.ERR, "category heartbeat failed: ", touch_err)
+                return send_json(503, { error = "Category storage unavailable", error_code = "REDIS_ERROR" })
+            end
+        end
         local ws_server = require "resty.websocket.server"
 
         -- Keep the polling timeouts modest to avoid busy looping while still
@@ -1880,7 +2132,7 @@ elseif method == "GET" then
             return _finish(200)
         end
 
-        local sres, serr = pub:subscribe("webhook:events")
+        local sres, serr = pub:subscribe(EVENT_CHANNEL)
         if not sres then
             increment_metric(red, "ws_backend_errors_total")
             wb:send_close()
@@ -1894,13 +2146,13 @@ elseif method == "GET" then
         wb:send_text(cjson.encode({
             type = "webhook.ws_ready",
             timestamp = iso8601_timestamp(),
-            data = { channel = "webhook:events" }
+            data = { channel = EVENT_CHANNEL }
         }))
 
         local function _ws_cleanup()
             increment_metric(red, "ws_disconnected_total")
             pcall(function()
-                pub:unsubscribe("webhook:events")
+                pub:unsubscribe(EVENT_CHANNEL)
             end)
             pcall(function()
                 _redis_put_back(pub)
@@ -1915,17 +2167,25 @@ elseif method == "GET" then
             end)
         end
 
+        local last_touch = ngx.now()
+        local touch_interval = math.max(1, math.min(20, math.floor(CFG.CATEGORY_IDLE_TTL / 3)))
+        local last_ping = ngx.now()
+        local pending_ping
         while true do
             -- 1) Bridge pub/sub messages to the WS client.
             local reply, rerr = pub:read_reply()
             if reply then
                 if reply[1] == "message" then
                     local msg = reply[3]
-                    local bytes, send_err = wb:send_text(msg)
-                    if not bytes then
-                        break
+                    local event = cjson.decode(msg)
+                    if type(event) == "table" and type(event.data) == "table"
+                        and event.data.category == ws_category then
+                        local bytes, send_err = wb:send_text(msg)
+                        if not bytes then
+                            break
+                        end
+                        increment_metric(red, "ws_messages_sent_total")
                     end
-                    increment_metric(red, "ws_messages_sent_total")
                 end
             elseif rerr and rerr ~= "timeout" then
                 increment_metric(red, "ws_backend_errors_total")
@@ -1942,6 +2202,29 @@ elseif method == "GET" then
                 break
             elseif typ == "ping" then
                 wb:send_pong(data)
+            elseif typ == "pong" then
+                pending_ping = nil
+            end
+            local now = ngx.now()
+            if pending_ping and now - pending_ping >= touch_interval * 2 then
+                break
+            end
+            if not pending_ping and now - last_ping >= touch_interval then
+                local ok, ping_err = wb:send_ping()
+                if not ok then
+                    ngx.log(ngx.WARN, "websocket ping failed: ", ping_err)
+                    break
+                end
+                pending_ping = now
+                last_ping = now
+            end
+            if lifecycle.managed(CFG, ws_category) and now - last_touch >= touch_interval then
+                local state, touch_err = lifecycle.touch(red, CFG, ws_category)
+                if not state then
+                    if touch_err ~= "EXPIRED" then ngx.log(ngx.ERR, "category heartbeat failed: ", touch_err) end
+                    break
+                end
+                last_touch = now
             end
             -- Ignore text/binary frames for now.
         end
@@ -1960,7 +2243,16 @@ elseif method == "GET" then
 
     -- GET /webhook/_stats - return statistics
     if category == "_stats" then
-        local stats = get_stats(red)
+        local stats_category = args.category
+        local valid, category_err = _validate_category(stats_category)
+        if not valid then
+            return send_json(400, { error = category_err, error_code = "INVALID_CATEGORY" })
+        end
+        local stats, stats_err = get_category_stats(red, stats_category)
+        if not stats then
+            ngx.log(ngx.ERR, "category statistics failed: ", stats_err)
+            return send_json(500, { error = "Statistics unavailable", error_code = "REDIS_ERROR" })
+        end
         return send_json(200, stats, {
             ["X-Total-Webhooks"] = tostring(stats.total_webhooks),
             ["X-Storage-Used"] = tostring(stats.total_size_bytes),
@@ -1968,10 +2260,18 @@ elseif method == "GET" then
         })
     end
 
-    -- GET /webhook/_export or GET /webhook/:category/_export - export webhooks
+    -- Exports must always be scoped to a category.
     if category == "_export" or key_from_path == "_export" then
-        local export_category = (category == "_export") and nil or category
-        local export_data = export_webhooks(red, export_category)
+        local export_category = (category == "_export") and args.category or category
+        local valid, category_err = _validate_category(export_category)
+        if not valid then
+            return send_json(400, { error = category_err, error_code = "INVALID_CATEGORY" })
+        end
+        local export_data, export_err = export_webhooks(red, export_category)
+        if not export_data then
+            ngx.log(ngx.ERR, "category export failed: ", export_err)
+            return send_json(503, { error = "Export unavailable", error_code = "REDIS_ERROR" })
+        end
 
         ngx.header.content_type = "application/json"
         ngx.header["Content-Disposition"] = string.format(
@@ -1983,14 +2283,20 @@ elseif method == "GET" then
         return send_json(200, export_data)
     end
 
-    -- GET /webhook/_search?q=term - search across all webhooks
+    -- Search only the requested category's index.
     if category == "_search" then
+        local search_category = args.category
+        local valid, category_err = _validate_category(search_category)
+        if not valid then
+            return send_json(400, { error = category_err, error_code = "INVALID_CATEGORY" })
+        end
+        local search_index = _index_key_for_category(search_category)
         local query = args.q
-        if not query or query == "" then
+        if type(query) ~= "string" or query == "" then
             return send_json(400, {
                 error = "Search query required",
                 error_code = "MISSING_QUERY",
-                usage = "GET /webhook/_search?q=searchterm"
+                usage = "GET /webhook/_search?category=name&q=searchterm"
             })
         end
 
@@ -2011,7 +2317,7 @@ elseif method == "GET" then
 
         -- Iterate in batches until we have enough matches or hit the scan cap.
         while #results < limit and scanned < SEARCH_MAX_CANDIDATES do
-            local raw, zerr = _zrevrangebyscore_withscores(red, INDEX_KEY, max_bound, "-inf", math.min(MAX_LIMIT, limit * 5))
+            local raw, zerr = _zrevrangebyscore_withscores(red, search_index, max_bound, "-inf", math.min(MAX_LIMIT, limit * 5))
             if not raw then
                 return send_json(500, { error = "Search index read failed", error_code = "REDIS_ERROR", details = zerr })
             end
@@ -2025,6 +2331,10 @@ elseif method == "GET" then
             local last_score = nil
             local score_by_member = {}
             for _, e in ipairs(entries) do
+                if e.member:sub(1, #search_category + 1) ~= search_category .. ":" then
+                    ngx.log(ngx.ERR, "category search index contains a foreign key")
+                    return send_json(500, { error = "Invalid category index", error_code = "REDIS_ERROR" })
+                end
                 scanned = scanned + 1
                 last_score = e.score
                 candidate_keys[#candidate_keys + 1] = e.member
@@ -2048,6 +2358,10 @@ elseif method == "GET" then
                     if val and val ~= ngx.null then
                         local ok, decoded = pcall(cjson.decode, val)
                         if ok and type(decoded) == "table" then
+                            if decoded.category ~= search_category then
+                                ngx.log(ngx.ERR, "category search found an invalid record")
+                                return send_json(500, { error = "Invalid category record", error_code = "REDIS_ERROR" })
+                            end
                             local payload_str = cjson.encode(decoded.payload or {})
                             if string.find(string.lower(payload_str), string.lower(query), 1, true) then
                                 local item = {
@@ -2079,7 +2393,7 @@ elseif method == "GET" then
 
         -- Determine whether there are more candidates below the last returned match.
         if last_match_score ~= nil then
-            local probe, _ = _zrevrangebyscore_withscores(red, INDEX_KEY, "(" .. tostring(last_match_score), "-inf", 1)
+            local probe, _ = _zrevrangebyscore_withscores(red, search_index, "(" .. tostring(last_match_score), "-inf", 1)
             if probe and #probe > 0 then
                 next_cursor = last_match_score
             else
@@ -2127,6 +2441,10 @@ elseif method == "GET" then
         end
         local ttl = red:ttl(full_key) or -1
         local decoded = cjson.decode(val)
+        if type(decoded) ~= "table" or decoded.category ~= category then
+            ngx.log(ngx.ERR, "invalid category record")
+            return send_json(500, { error = "Invalid category record", error_code = "REDIS_ERROR" })
+        end
 
         -- Check for callback URL
         local callback_url = _get_callback_url(red, key_from_path)
@@ -2136,8 +2454,12 @@ elseif method == "GET" then
             ttl = ttl,
             category = decoded and decoded.category or nil,
             created_at = decoded and decoded.created_at or nil,
+            request_method = _normalize_request_method(decoded and decoded.request_method or "POST"),
             value = decoded and decoded.payload or val,
-            callback_url = callback_url
+            callback_url = callback_url,
+            request_headers = decoded and decoded.request_headers or nil,
+            size = decoded and decoded.size or nil,
+            remote_addr = decoded and decoded.remote_addr or nil
         })
     else
         -- GET /webhook/:category - list all keys in category with optional filtering
@@ -2179,6 +2501,10 @@ elseif method == "GET" then
             local keys = {}
             local last_score = nil
             for _, e in ipairs(entries) do
+                if not _key_matches_category(category, e.member) then
+                    ngx.log(ngx.ERR, "category index contains a foreign key")
+                    return send_json(500, { error = "Invalid category index", error_code = "REDIS_ERROR" })
+                end
                 scanned = scanned + 1
                 last_score = e.score
                 local ts = since and _parse_key_timestamp(e.member) or nil
@@ -2195,7 +2521,11 @@ elseif method == "GET" then
                 next_cursor = last_score
             end
 
-            local objects = _load_webhook_objects(red, keys, include_payload)
+            local objects, load_err = _load_webhook_objects(red, keys, include_payload, category)
+            if not objects then
+                ngx.log(ngx.ERR, "category list failed: ", load_err)
+                return send_json(500, { error = "Category list unavailable", error_code = "REDIS_ERROR" })
+            end
             for _, obj in ipairs(objects) do
                 if #collected >= limit then
                     break
@@ -2295,18 +2625,27 @@ elseif method == "PATCH" then
     if updates.ttl then
         local new_ttl = tonumber(updates.ttl)
         if new_ttl and new_ttl > 0 then
-            red:expire(full_key, new_ttl)
-            changes.ttl = new_ttl
-
-            -- Also update callback TTL if exists
-            local k_new = CALLBACK_PREFIX .. key_from_path
-            if red:exists(k_new) == 1 then
-                red:expire(k_new, new_ttl)
-            end
-
-            local k_old = CALLBACK_PREFIX_FALLBACK .. key_from_path
-            if k_old ~= k_new and red:exists(k_old) == 1 then
-                red:expire(k_old, new_ttl)
+            if lifecycle.managed(CFG, category) then
+                local actual, extend_err = lifecycle.extend(red, CFG, category, key_from_path, new_ttl)
+                if not actual then
+                    if extend_err == "EXPIRED" or extend_err == "NOT_FOUND" then
+                        return send_json(404, { error = "Category or key expired", error_code = "KEY_NOT_FOUND" })
+                    end
+                    ngx.log(ngx.ERR, "category TTL update failed: ", extend_err)
+                    return send_json(503, { error = "Category storage unavailable", error_code = "REDIS_ERROR" })
+                end
+                changes.ttl = actual
+            else
+                red:expire(full_key, new_ttl)
+                changes.ttl = new_ttl
+                local k_new = CALLBACK_PREFIX .. key_from_path
+                if red:exists(k_new) == 1 then
+                    red:expire(k_new, new_ttl)
+                end
+                local k_old = CALLBACK_PREFIX_FALLBACK .. key_from_path
+                if k_old ~= k_new and red:exists(k_old) == 1 then
+                    red:expire(k_old, new_ttl)
+                end
             end
         end
     end
@@ -2325,7 +2664,11 @@ elseif method == "PATCH" then
             end
             local current_ttl = red:ttl(full_key)
             if current_ttl and current_ttl > 0 then
-                _set_callback_url(red, key_from_path, updates.callback_url, current_ttl)
+                local callback_ok, callback_err = _set_callback_url(red, key_from_path, updates.callback_url, current_ttl)
+                if not callback_ok then
+                    ngx.log(ngx.ERR, "callback storage failed: ", callback_err)
+                    return send_json(503, { error = "Callback storage unavailable", error_code = "REDIS_ERROR" })
+                end
                 changes.callback_url = updates.callback_url
             end
         end

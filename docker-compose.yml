@@ -16,6 +16,10 @@ services:
     environment:
       WEBHOOK_REDIS_HOST: valkey
       WEBHOOK_REDIS_PORT: "6379"
+      WEBHOOK_MANAGED_CATEGORIES: ${WEBHOOK_MANAGED_CATEGORIES:-}
+      WEBHOOK_CATEGORY_MAX_AGE: ${WEBHOOK_CATEGORY_MAX_AGE:-}
+      WEBHOOK_CATEGORY_IDLE_TTL: ${WEBHOOK_CATEGORY_IDLE_TTL:-}
+      WEBHOOK_CATEGORY_ENTRY_LIMIT: ${WEBHOOK_CATEGORY_ENTRY_LIMIT:-}
       WEBHOOK_API_KEYS: ${WEBHOOK_API_KEYS:-}
       WEBHOOK_API_KEY_HASHES: ${WEBHOOK_API_KEY_HASHES:-}
       WEBHOOK_AUTH_EXEMPT: ${WEBHOOK_AUTH_EXEMPT:-}
@@ -41,10 +45,27 @@ services:
       valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats"]
+      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats?category=default"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  openresty_managed:
+    profiles: ["managed"]
+    build: .
+    ports:
+      - "8082:80"
+    environment:
+      WEBHOOK_REDIS_HOST: valkey
+      WEBHOOK_REDIS_PORT: "6379"
+      WEBHOOK_PREFIX: "managed:"
+      WEBHOOK_MANAGED_CATEGORIES: "true"
+      WEBHOOK_CATEGORY_MAX_AGE: "15"
+      WEBHOOK_CATEGORY_IDLE_TTL: "6"
+      WEBHOOK_CATEGORY_ENTRY_LIMIT: "100"
+    depends_on:
+      valkey:
+        condition: service_healthy
 
   # Second instance used by ./tests/test_config.py to validate webhook_config module overrides.
   openresty_config:
@@ -81,7 +102,7 @@ services:
       valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats"]
+      test: ["CMD", "curl", "-f", "http://localhost/webhook/_stats?category=cfg"]
       interval: 10s
       timeout: 5s
       retries: 5

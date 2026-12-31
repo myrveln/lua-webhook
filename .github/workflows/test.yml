@@ -57,6 +57,14 @@ jobs:
         cd tests
         make test auth
 
+    - name: Run tests (managed categories)
+      env:
+        BASE_URL: http://localhost:8080/webhook
+        PYTEST_ARGS: "--cov=. --cov-append --cov-report="
+      run: |
+        cd tests
+        make test managed
+
     - name: Run tests (CORS)
       env:
         BASE_URL: http://localhost:8080/webhook
@@ -114,11 +122,11 @@ jobs:
 
     - name: Show logs on failure
       if: failure()
-      run: docker compose logs
+      run: docker compose --profile managed logs
 
     - name: Stop services
       if: always()
-      run: docker compose down
+      run: docker compose --profile managed down
 
     - name: Upload coverage
       if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && env.CODECOV_TOKEN != ''

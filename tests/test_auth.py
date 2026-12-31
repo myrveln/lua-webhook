@@ -34,7 +34,7 @@ def _headers_x_api_key(key: str) -> dict:
 class TestWebhookAuthentication:
     def test_stats_endpoint_exempt(self):
         """If _stats is in WEBHOOK_AUTH_EXEMPT, it must work without a key."""
-        response = requests.get(f"{BASE_URL}/_stats")
+        response = requests.get(f"{BASE_URL}/_stats?category=default")
         assert response.status_code == 200
 
     def test_missing_api_key_is_401(self):

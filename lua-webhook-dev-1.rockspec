@@ -21,6 +21,7 @@ dependencies = {
   "lua >= 5.1",
   "lua-cjson",
   "lua-resty-redis",
+  "lua-resty-string",
 }
 build = {
   type = "builtin",
@@ -29,5 +30,6 @@ build = {
     ["lua_webhook.settings"] = "lua_webhook/settings.lua",
     ["lua_webhook.cors"] = "lua_webhook/cors.lua",
     ["lua_webhook.redis_client"] = "lua_webhook/redis_client.lua",
+    ["lua_webhook.category_lifecycle"] = "lua_webhook/category_lifecycle.lua",
   },
 }

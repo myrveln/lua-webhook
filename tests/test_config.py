@@ -37,7 +37,7 @@ def _headers_json_and_key(key: str) -> dict:
 
 
 def _get_stats() -> dict:
-    resp = requests.get(f"{BASE_URL_CONFIG}/_stats")
+    resp = requests.get(f"{BASE_URL_CONFIG}/_stats?category={EXPECTED_DEFAULT_CATEGORY}")
     assert resp.status_code == 200
     return resp.json()
 
@@ -153,7 +153,7 @@ def wait_for_openresty_config() -> None:
 class TestWebhookConfigModule:
     def test_stats_is_exempt_without_auth(self):
         """AUTH_EXEMPT in the module should allow _stats without a key."""
-        resp = requests.get(f"{BASE_URL_CONFIG}/_stats")
+        resp = requests.get(f"{BASE_URL_CONFIG}/_stats?category={EXPECTED_DEFAULT_CATEGORY}")
         assert resp.status_code == 200
 
     def test_auth_is_enabled_via_module(self):
