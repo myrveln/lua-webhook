@@ -31,7 +31,7 @@ COMPOSE?=docker compose
 # Extra args to pass through to pytest (CI uses this for coverage flags)
 PYTEST_ARGS?=
 
-TEST_MODES=all noauth auth cors rate_limit hash_auth callback_allowlist
+TEST_MODES=all noauth auth managed cors rate_limit hash_auth callback_allowlist
 
 .PHONY: test deps venv clean $(TEST_MODES)
 
@@ -67,6 +67,11 @@ auth: deps
 	TEST_API_KEY="$(TEST_API_KEY)" TEST_CONFIG_API_KEY="$(TEST_CONFIG_API_KEY)" \
 	COMPOSE="$(COMPOSE)" PYTEST_ARGS="$(PYTEST_ARGS)" \
 	bash ./run_tests.sh auth
+
+managed: deps
+	@BASE_URL="$(BASE_URL)" BASE_URL_CONFIG="$(BASE_URL_CONFIG)" \
+	COMPOSE="$(COMPOSE)" PYTEST_ARGS="$(PYTEST_ARGS)" \
+	bash ./run_tests.sh managed
 
 cors: deps
 	@BASE_URL="$(BASE_URL)" BASE_URL_CONFIG="$(BASE_URL_CONFIG)" \

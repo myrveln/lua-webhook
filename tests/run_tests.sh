@@ -20,7 +20,7 @@ if [[ -x ".venv/bin/python" ]]; then
 fi
 
 compose_down() {
-  (cd "${ROOT_DIR}" && ${COMPOSE} down -v) >/dev/null 2>&1 || true
+  (cd "${ROOT_DIR}" && ${COMPOSE} --profile managed down -v) >/dev/null
 }
 
 compose_up() {
@@ -53,6 +53,7 @@ run_mode() {
     all)
       run_mode noauth
       run_mode auth
+      run_mode managed
       run_mode cors
       run_mode rate_limit
       run_mode hash_auth
@@ -67,6 +68,17 @@ run_mode() {
       BASE_URL="$BASE_URL" BASE_URL_CONFIG="$BASE_URL_CONFIG" \
         WEBHOOK_TEST_CONFIG_API_KEY="$TEST_CONFIG_API_KEY" \
         "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_webhook.py test_events.py test_ws.py test_config.py
+      compose_down
+      ;;
+
+    managed)
+      compose_down
+      (cd "${ROOT_DIR}" && WEBHOOK_API_KEYS= WEBHOOK_API_KEY_HASHES= WEBHOOK_AUTH_EXEMPT= WEBHOOK_MANAGED_CATEGORIES= \
+        ${COMPOSE} --profile managed up -d --build valkey openresty openresty_managed)
+      wait_for_http_200 "${BASE_URL}/_stats?category=default"
+      wait_for_http_200 "http://localhost:8082/webhook/_stats?category=default"
+      BASE_URL="$BASE_URL" WEBHOOK_MANAGED_TEST_URL="http://localhost:8082/webhook" \
+        "$PY_BIN" -m pytest -v ${PYTEST_ARGS} test_category_lifecycle.py
       compose_down
       ;;
 
@@ -124,7 +136,7 @@ run_mode() {
 
     *)
       echo "Unknown mode: $m"
-      echo "Valid modes: all noauth auth cors rate_limit hash_auth callback_allowlist"
+      echo "Valid modes: all noauth auth managed cors rate_limit hash_auth callback_allowlist"
       exit 2
       ;;
   esac

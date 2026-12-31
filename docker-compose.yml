@@ -50,6 +50,23 @@ services:
       timeout: 5s
       retries: 5
 
+  openresty_managed:
+    profiles: ["managed"]
+    build: .
+    ports:
+      - "8082:80"
+    environment:
+      WEBHOOK_REDIS_HOST: valkey
+      WEBHOOK_REDIS_PORT: "6379"
+      WEBHOOK_PREFIX: "managed:"
+      WEBHOOK_MANAGED_CATEGORIES: "true"
+      WEBHOOK_CATEGORY_MAX_AGE: "15"
+      WEBHOOK_CATEGORY_IDLE_TTL: "6"
+      WEBHOOK_CATEGORY_ENTRY_LIMIT: "100"
+    depends_on:
+      valkey:
+        condition: service_healthy
+
   # Second instance used by ./tests/test_config.py to validate webhook_config module overrides.
   openresty_config:
     build: .
