@@ -13,6 +13,7 @@ import websockets
 
 
 BASE = os.getenv("WEBHOOK_MANAGED_TEST_URL", "").rstrip("/")
+OTHER_BASE = os.getenv("BASE_URL", "").rstrip("/")
 REDIS_PORT = int(os.getenv("WEBHOOK_MANAGED_TEST_REDIS_PORT", "6379"))
 pytestmark = pytest.mark.skipif(not BASE, reason="requires an isolated managed-category server")
 
@@ -180,17 +181,15 @@ def test_unresponsive_websocket_stops_renewing_category():
         assert requests.get(f"{BASE}/{category}", timeout=5).status_code == 404
 
 
+@pytest.mark.skipif(not OTHER_BASE, reason="requires a second server with a different Redis prefix")
 def test_websocket_events_are_isolated_by_redis_prefix():
-    other_base = os.getenv("BASE_URL", "").rstrip("/")
-    if not other_base:
-        pytest.skip("requires a second server with a different Redis prefix")
     parsed = urlparse(BASE)
     ws_url = f"ws://{parsed.netloc}{parsed.path}/_ws?category=default"
 
     async def run():
         async with websockets.connect(ws_url, proxy=None) as ws:
             await asyncio.wait_for(ws.recv(), 5)
-            other = await asyncio.to_thread(requests.post, other_base, json={"other": True}, timeout=5)
+            other = await asyncio.to_thread(requests.post, OTHER_BASE, json={"other": True}, timeout=5)
             assert other.status_code == 200
             own = await asyncio.to_thread(requests.post, BASE, json={"own": True}, timeout=5)
             assert own.status_code == 200
